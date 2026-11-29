@@ -2921,3 +2921,290 @@ async def create_event_no_guests(
         start_timezone=start_timezone,
         end_timezone=end_timezone,
     )
+
+
+# ---------------------------------------------------------------------------
+# fork-local tools, not upstream (2026-11-29). Change or delete an event that
+# is the account's alone: no guests, and the account organized it.
+#
+# create_event_no_guests (above) can only add. Changing or deleting is where
+# manage_event reaches other people: a change to an event with guests updates
+# their copies, a delete cancels it on them, and deleting an event someone else
+# organized declines it as the account. So these two refuse, in plain words,
+# unless the event as Google holds it right now (read again just before the
+# write) passes _why_not_own_event: no attendee but the account itself, a full
+# attendee list, the account as organizer and creator, an ordinary event (not
+# out-of-office or focus time, which decline other people's meetings), and not
+# already deleted. The write then carries that read's ETag (If-Match), so a
+# guest added between the read and the write makes Google refuse it (412)
+# instead of saving it, and it always goes with sendUpdates="none". Like
+# create_event_no_guests, neither tool has a parameter that reaches another
+# person: no attendees, guest rights, conference, attachments or send_updates.
+#
+# Tier filtering is a NAME allowlist (core/tool_tiers.yaml);
+# tests/gcalendar/test_own_event_no_guests.py guards the names, the parameter
+# lists and every refusal.
+# ---------------------------------------------------------------------------
+
+_OTHER_EVENT_TYPES = {
+    "outOfOffice": "an out-of-office block",
+    "focusTime": "a focus-time block",
+    "workingLocation": "a working-location entry",
+    "birthday": "a birthday",
+    "fromGmail": "an event Gmail added",
+}
+
+
+def _same_email(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b and a.strip().lower() == b.strip().lower())
+
+
+def _why_not_own_event(
+    event: Dict[str, Any], user_google_email: Optional[str]
+) -> List[str]:
+    """Every reason this event isn't the account's alone, in plain words (none when it is)."""
+    if event.get("status") == "cancelled":
+        return ["it has already been deleted"]
+    event_type = event.get("eventType") or "default"
+    if event_type != "default":
+        return [
+            f"it is {_OTHER_EVENT_TYPES.get(event_type, f'a {event_type} event')}, "
+            "which these tools don't touch"
+        ]
+    reasons = []
+    others = [a for a in event.get("attendees") or [] if not a.get("self")]
+    people = sum(1 for a in others if not a.get("resource"))
+    rooms = len(others) - people
+    if people:
+        reasons.append(f"it has {people} guest{'' if people == 1 else 's'}")
+    if rooms:
+        reasons.append(f"it has {rooms} room{'' if rooms == 1 else 's'} booked")
+    if event.get("attendeesOmitted"):
+        reasons.append("Google left out part of its guest list, so it may have guests")
+    if not (event.get("organizer") or {}).get("self"):
+        reasons.append("the user isn't its organizer")
+    creator = event.get("creator") or {}
+    if not creator.get("self") and not _same_email(
+        creator.get("email"), user_google_email
+    ):
+        reasons.append("someone else created it")
+    return reasons
+
+
+def _refusal(verb: str, why: str) -> UserInputError:
+    return UserInputError(
+        f"Nothing was {verb}: {why}. The user can change it themselves in Google Calendar."
+    )
+
+
+async def _read_own_event(
+    service,
+    calendar_id: str,
+    event_id: str,
+    user_google_email: Optional[str],
+    verb: str,
+) -> Dict[str, Any]:
+    """The event as Google holds it now, or a refusal saying why it isn't the account's alone."""
+    try:
+        event = await asyncio.to_thread(
+            service.events().get(calendarId=calendar_id, eventId=event_id).execute
+        )
+    except HttpError as error:
+        if error.resp.status in (404, 410):
+            raise _refusal(
+                verb, f"there is no event '{event_id}' on calendar '{calendar_id}'"
+            ) from error
+        raise
+    reasons = _why_not_own_event(event, user_google_email)
+    if reasons:
+        raise _refusal(verb, " and ".join(reasons))
+    if not event.get("etag"):
+        # Without its version tag the write couldn't be made conditional on nothing
+        # having changed since this read, so it isn't made at all.
+        raise _refusal(verb, "Google didn't return the event's version tag")
+    return event
+
+
+async def _write_if_unchanged(request, etag: str, verb: str) -> Any:
+    """Execute a write only if the event still has the ETag it had when it was checked."""
+    request.headers["If-Match"] = etag
+    try:
+        return await asyncio.to_thread(request.execute)
+    except HttpError as error:
+        if error.resp.status == 412:
+            raise _refusal(
+                verb,
+                "the event changed in Google Calendar a moment ago; read it again before retrying",
+            ) from error
+        raise
+
+
+@server.tool(
+    title="Update Event (no guests)",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("update_event_no_guests", service_type="calendar")
+@require_google_service("calendar", "calendar_events")
+async def update_event_no_guests(
+    service,
+    user_google_email: str,
+    event_id: str,
+    calendar_id: str = "primary",
+    summary: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    description: Optional[str] = None,
+    location: Optional[str] = None,
+    timezone: Optional[str] = None,
+    reminders: Optional[Union[str, List[Dict[str, Any]]]] = None,
+    use_default_reminders: Optional[bool] = None,
+    transparency: Optional[str] = None,
+    recurrence: Optional[StringList] = None,
+    *,
+    start_timezone: Optional[str] = None,
+    end_timezone: Optional[str] = None,
+) -> str:
+    """
+    Changes an event that is the user's alone: one with no guests, which the user organized.
+    Use it to move something on the user's own calendar or fix its title, notes or place.
+    It refuses, saying why, an event with guests or a booked room, one someone else organized
+    or created, and out-of-office or focus-time blocks; the user changes those themselves in
+    Google Calendar. It cannot add guests or a meeting link, and nobody is ever notified.
+
+    Only the fields given change. To move an event, give both start_time and end_time.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        event_id (str): The event's ID (from get_events). For one occurrence of a repeating event, that occurrence's ID.
+        calendar_id (str): Calendar ID (default: 'primary', the user's own calendar).
+        summary (Optional[str]): New title.
+        start_time (Optional[str]): New start, as in create_event_no_guests. Give end_time with it.
+        end_time (Optional[str]): New end. All-day end dates are exclusive. Give start_time with it.
+        description (Optional[str]): New description ("" clears it).
+        location (Optional[str]): New location ("" clears it).
+        timezone (Optional[str]): IANA timezone for the new start and end (e.g., "America/Chicago").
+        reminders (Optional[Union[str, List[Dict[str, Any]]]]): Custom reminders, replacing the event's own.
+        use_default_reminders (Optional[bool]): Whether to use the calendar's default reminders.
+        transparency (Optional[str]): "opaque" (busy) or "transparent" (free).
+        recurrence (Optional[List[str]]): RFC5545 recurrence rules, replacing the event's own.
+        start_timezone (Optional[str]): IANA timezone for the start boundary only.
+        end_timezone (Optional[str]): IANA timezone for the end boundary only.
+
+    Returns:
+        str: Confirmation with the event's link and saved times, or why nothing changed.
+    """
+    verb = "changed"
+    if (start_time is None) != (end_time is None):
+        raise UserInputError(
+            "Nothing was changed: give both start_time and end_time to move an event, "
+            "so its length stays what you mean."
+        )
+    body: Dict[str, Any] = {}
+    if summary is not None:
+        body["summary"] = summary
+    if start_time is not None:
+        body["start"] = _build_time_boundary(
+            start_time, start_timezone if start_timezone is not None else timezone
+        )
+        body["end"] = _build_time_boundary(
+            end_time, end_timezone if end_timezone is not None else timezone
+        )
+    if description is not None:
+        body["description"] = description
+    if location is not None:
+        body["location"] = location
+    if recurrence is not None:
+        body["recurrence"] = recurrence
+    if reminders is not None:
+        # Custom reminders turn the calendar's defaults off, as in create_event_no_guests.
+        reminder_data: Dict[str, Any] = {"useDefault": False}
+        validated = _parse_reminders_json(reminders, "update_event_no_guests")
+        if validated:
+            reminder_data["overrides"] = validated
+        body["reminders"] = reminder_data
+    elif use_default_reminders is not None:
+        body["reminders"] = {"useDefault": use_default_reminders}
+    _apply_transparency_if_valid(body, transparency, "update_event_no_guests")
+    if not body:
+        raise UserInputError("Nothing was changed: no field to change was given.")
+
+    event = await _read_own_event(
+        service, calendar_id, event_id, user_google_email, verb
+    )
+    updated = await _write_if_unchanged(
+        service.events().patch(
+            calendarId=calendar_id,
+            eventId=event_id,
+            body=body,
+            conferenceDataVersion=0,
+            sendUpdates="none",
+        ),
+        event["etag"],
+        verb,
+    )
+    logger.info(
+        f"[update_event_no_guests] Updated event {event_id} for {user_google_email}"
+    )
+    return (
+        f"Successfully updated event '{updated.get('summary', '')}' (ID: {event_id}) "
+        f"for {user_google_email}; nobody was notified. "
+        f"Link: {updated.get('htmlLink', 'No link available')}"
+        + _saved_event_times(updated)
+    )
+
+
+@server.tool(
+    title="Delete Event (no guests)",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("delete_event_no_guests", service_type="calendar")
+@require_google_service("calendar", "calendar_events")
+async def delete_event_no_guests(
+    service,
+    user_google_email: str,
+    event_id: str,
+    calendar_id: str = "primary",
+) -> str:
+    """
+    Deletes an event that is the user's alone: one with no guests, which the user organized.
+    It refuses, saying why, an event with guests or a booked room, one someone else organized
+    or created (deleting that would decline it), and out-of-office or focus-time blocks; the
+    user deletes those themselves in Google Calendar. Nobody is ever notified. Deleting a
+    repeating event's own ID deletes every occurrence; an occurrence's ID deletes just that one.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        event_id (str): The event's ID (from get_events).
+        calendar_id (str): Calendar ID (default: 'primary', the user's own calendar).
+
+    Returns:
+        str: Confirmation, or why nothing was deleted.
+    """
+    verb = "deleted"
+    event = await _read_own_event(
+        service, calendar_id, event_id, user_google_email, verb
+    )
+    await _write_if_unchanged(
+        service.events().delete(
+            calendarId=calendar_id, eventId=event_id, sendUpdates="none"
+        ),
+        event["etag"],
+        verb,
+    )
+    logger.info(
+        f"[delete_event_no_guests] Deleted event {event_id} for {user_google_email}"
+    )
+    return (
+        f"Successfully deleted event '{event.get('summary', '')}' (ID: {event_id}) "
+        f"from calendar '{calendar_id}' for {user_google_email}; nobody was notified."
+    )
