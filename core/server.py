@@ -767,6 +767,9 @@ def configure_server_for_http():
                     client_secret=config.client_secret,
                     base_url=config.get_oauth_base_url(),
                     redirect_path=config.redirect_path,
+                    # fork-local (2026-12-24): always show Google's account picker.
+                    # Upstream v2.6.0+ has a setting for this; the test says how to swap.
+                    extra_authorize_params={"prompt": "select_account consent"},
                     required_scopes=provider_required_scopes,
                     valid_scopes=provider_valid_scopes,
                     client_storage=client_storage,
